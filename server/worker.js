@@ -70,7 +70,6 @@ function createWorker({
           await updateWoofiProDailyVolumeHistoryCommand()
           failureStatus = 'publish-error'
           const woofiProVolumeHistory = await getExchangeVolumeHistoryQuery({ exchangeId: 'woofi_pro' })
-          await cache.update({ woofiProVolumeHistory })
           socket.emit('send', { woofiProVolumeHistory })
           woofiProRefreshStatus = 'ok'
         } catch (error) {
