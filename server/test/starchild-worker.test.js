@@ -24,6 +24,8 @@ function createTestWorker(updateStarChildPlatformStatsCommand) {
     workerLogger: quietLogger,
     cache: { update: async () => {} },
     updateStarChildPlatformStatsCommand,
+    updateWoofiProDailyVolumeHistoryCommand: async () => {},
+    getExchangeVolumeHistoryQuery: async () => [],
   })
   return { schedules, worker }
 }

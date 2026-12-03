@@ -1,207 +1,70 @@
-const knex = require('../database/knex')
-const { client } = require('../database')
-const fetchWoofiProDailyVolumeHistory = require('../queries/fetchWoofiProDailyVolumeHistory')
-const request = require('../lib/request')
-const dayjs = require('../lib/dayjs')
-const fs = require('fs')
-const tempFile = './temp.csv'
 const axios = require('axios')
+const { client } = require('../database')
+const dayjs = require('../lib/dayjs')
 
-let running = false
+const BROKER_ID = 'woofi_pro'
+const DAILY_STATS_URL = 'https://api.orderly.org/md/volume/builder/daily_stats'
+const DECIMAL = /^\d+(?:\.\d+)?$/
 
 module.exports = async function updateWoofiProDailyVolumeHistory() {
-  if (running) {
-    console.log('updateWoofiProDailyVolumeHistory is already running.')
-    return
-  }
-  running = true
-
+  let data
   try {
-    const { volumeHistory, accountAddressMap, isFullHistory } = await fetchWoofiProDailyVolumeHistory()
-    if (!volumeHistory || !accountAddressMap) return
-
-    const { update, aggregatedVolumes } = prepareUpdateData(volumeHistory, accountAddressMap)
-    checkForDuplicateKeys(update)
-    const volumeHistoryUpdate = await prepareVolumeHistoryUpdate(isFullHistory, aggregatedVolumes)
-
-    await updateDatabase(update, volumeHistoryUpdate)
-    const csv = await generateCSV()
-
-    const fileSizeInMB = await uploadCSV(csv)
-    cleanUpTempFile(fileSizeInMB)
+    const response = await axios.get(DAILY_STATS_URL, {
+      params: { broker_id: BROKER_ID },
+      timeout: 15000,
+    })
+    data = response.data
   } catch (error) {
-    console.error('Error in updateWoofiProDailyVolumeHistory:', error)
-  } finally {
-    running = false
+    throw new Error(`Orderly daily stats request failed (${error.response?.status || error.code || 'unknown error'})`)
   }
+
+  const today = dayjs.utc().startOf('day')
+  const todayDate = today.format('YYYY-MM-DD')
+  const rows = parseDailyStats(data, todayDate)
+  if (!rows.some(({ date }) => date >= today.subtract(1, 'day').format('YYYY-MM-DD'))) {
+    throw new Error('Orderly daily stats are stale')
+  }
+
+  // Fill any missing dates, and refresh the last saved day and the recent
+  // window to pick up corrections and partial-day volume.
+  await client.none(
+    `WITH refresh_window AS (
+       SELECT LEAST($3, COALESCE(MAX(date), $3)) AS start_date
+       FROM volume_by_exchange
+       WHERE exchange = $1
+     )
+     INSERT INTO volume_by_exchange (date, exchange, volume)
+     SELECT date, $1, taker_volume + maker_volume
+     FROM jsonb_to_recordset($2::jsonb)
+       AS volume_rows(date text, taker_volume numeric, maker_volume numeric)
+     ON CONFLICT (date, exchange) DO UPDATE SET volume = EXCLUDED.volume
+     WHERE volume_by_exchange.date >= (SELECT start_date FROM refresh_window)
+       AND volume_by_exchange.volume IS DISTINCT FROM EXCLUDED.volume`,
+    [BROKER_ID, JSON.stringify(rows), today.subtract(2, 'day').format('YYYY-MM-DD')]
+  )
 }
 
-function prepareUpdateData(volumeHistory, accountAddressMap) {
-  const updateMap = {}
-  const aggregatedVolumes = {}
+function parseDailyStats(data, today) {
+  if (!Array.isArray(data)) throw new Error('Invalid Orderly daily stats response')
 
-  for (const { perp_volume, account_id, date } of volumeHistory) {
-    const mappedAccountId = accountAddressMap[account_id]
-    if (!mappedAccountId) continue // skip unknown mappings
-
-    const key = `${mappedAccountId}-${date}`
-
-    if (!updateMap[key]) {
-      updateMap[key] = {
-        account_id: mappedAccountId,
-        date,
-        volume: perp_volume,
-      }
-    } else {
-      updateMap[key].volume += perp_volume
+  const dates = new Set()
+  return data.map(row => {
+    const { date: timestamp, takerVolume, makerVolume } = row || {}
+    const date = typeof timestamp === 'string' ? timestamp.slice(0, 10) : ''
+    if (
+      date > today ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+      !dayjs.utc(date).isValid() ||
+      dayjs.utc(date).format('YYYY-MM-DD') !== date ||
+      timestamp !== `${date}T00:00:00.000Z` ||
+      dates.has(date) ||
+      typeof takerVolume !== 'string' || !DECIMAL.test(takerVolume) ||
+      typeof makerVolume !== 'string' || !DECIMAL.test(makerVolume)
+    ) {
+      throw new Error('Invalid or duplicate row in Orderly daily stats response')
     }
 
-    aggregatedVolumes[date] = (aggregatedVolumes[date] || 0) + perp_volume
-  }
-
-  const update = Object.values(updateMap)
-
-  const dedupedUpdateMap = {}
-  for (const row of update) {
-    const key = `${row.account_id}-${row.date}`
-    if (!dedupedUpdateMap[key]) {
-      dedupedUpdateMap[key] = row
-    } else {
-      dedupedUpdateMap[key].volume += row.volume
-    }
-  }
-  const dedupedUpdate = Object.values(dedupedUpdateMap)
-  return { update: dedupedUpdate, aggregatedVolumes }
-}
-
-async function prepareVolumeHistoryUpdate(isFullHistory, aggregatedVolumes) {
-  const volumeHistoryUpdate = []
-
-  if (!isFullHistory) {
-    const allData = await client.query(`SELECT date, sum(volume) as volume FROM woofi_pro_daily_volume_by_account GROUP BY date;`)
-    allData.forEach(({ date, volume }) => {
-      volumeHistoryUpdate.push({
-        date,
-        exchange: 'woofi_pro',
-        volume
-      })
-    })
-  } else {
-    Object.entries(aggregatedVolumes).forEach(([date, volume]) => {
-      volumeHistoryUpdate.push({
-        date,
-        exchange: 'woofi_pro',
-        volume
-      })
-    })
-  }
-
-  return volumeHistoryUpdate
-}
-
-async function updateDatabase(update, volumeHistoryUpdate) {
-  const query = knex('woofi_pro_daily_volume_by_account')
-    .insert(update)
-    .onConflict(['account_id', 'date'])
-    .merge(['volume']);
-
-  await client.query(`${query}`)
-    .catch(error => {
-      console.error('Error in updateWoofiProDailyVolumeHistory:', error)
-    })
-
-  const aggregateQuery = knex('volume_by_exchange')
-    .insert(volumeHistoryUpdate)
-    .onConflict(['date', 'exchange'])
-    .merge(['volume']);
-
-  await client.query(`${aggregateQuery}`)
-    .catch(error => {
-      console.error('Error in updateWoofiProDailyVolumeHistory:', error)
-    })
-}
-
-async function generateCSV() {
-  const header = ['date', 'account_id', 'volume']
-  const queryResult = await client.query(`SELECT * FROM woofi_pro_daily_volume_by_account ORDER BY date ASC;`)
-  const csvRows = queryResult.map(item => [
-    dayjs.utc(item.date).toISOString(),
-    item.account_id,
-    item.volume,
-  ].join(','))
-
-  return [header.join(','), ...csvRows].join('\n')
-}
-
-async function uploadCSV(csv) {
-  fs.writeFileSync(tempFile, csv)
-  const fileSizeInBytes = fs.statSync(tempFile).size
-  const fileSizeInMB = fileSizeInBytes / (1024 * 1024)
-
-  if (fileSizeInMB > 200) {
-    console.log('CSV file size exceeds the 200 MB limit. Please reduce the data size.')
-    return fileSizeInMB
-  }
-
-  try {
-    const response = await axios.post(
-      'https://api.dune.com/api/v1/table/upload/csv',
-      {
-        data: csv,
-        description: 'Woofi Pro Daily Volume by Account',
-        table_name: 'woofi_pro_daily_volume_by_account',
-        is_private: false
-      },
-      {
-        headers: {
-          'X-Dune-Api-Key': process.env.DUNE_API_KEY,
-          'Content-Type': 'application/json',
-        },
-        timeout: 30000, // 30 second timeout
-        maxContentLength: Infinity,
-        maxBodyLength: Infinity
-      }
-    )
-    console.log('Upload response:', response.status, response.statusText)
-  } catch (err) {
-    console.error('Upload failed:', err.code || err.message, err?.response?.data || '')
-  }
-
-  return fileSizeInMB
-}
-
-function cleanUpTempFile(fileSizeInMB) {
-  fs.unlinkSync(tempFile)
-  console.log(`CSV file size: ${fileSizeInMB} MB`)
-}
-
-function combineDuplicateData(data) {
-  const combined = {}
-
-  for (const entry of data) {
-    const key = `${entry.account_id}-${entry.date}`
-
-    if (!combined[key]) {
-      combined[key] = {
-        account_id: entry.account_id,
-        date: entry.date,
-        perp_volume: entry.perp_volume,
-      }
-    } else {
-      combined[key].perp_volume += entry.perp_volume
-    }
-  }
-
-  return Object.values(combined)
-}
-
-function checkForDuplicateKeys(update) {
-  const seen = new Set()
-  for (const row of update) {
-    const key = `${row.account_id}-${row.date}`
-    if (seen.has(key)) {
-      console.error('❌ Duplicate detected in final update array:', key)
-    }
-    seen.add(key)
-  }
+    dates.add(date)
+    return { date, taker_volume: takerVolume, maker_volume: makerVolume }
+  })
 }

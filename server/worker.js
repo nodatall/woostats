@@ -9,6 +9,7 @@ const updateExchangeVolumeHistory = require('./commands/updateExchangeVolumeHist
 const updateWoofi24hrVolume = require('./commands/updateWoofi24hrVolume')
 // const updateWoofiFeeHistory = require('./commands/updateWoofiFeeHistory')
 const updateWoofiProDailyVolumeHistory = require('./commands/updateWoofiProDailyVolumeHistory')
+const updateWoofiProDailyVolumeByAccount = require('./commands/updateWoofiProDailyVolumeByAccount')
 const updateTotalWoofiMp = require('./commands/updateTotalWoofiMp')
 const updateStarChildPlatformStats = require('./commands/updateStarChildPlatformStats')
 
@@ -24,11 +25,13 @@ function createWorker({
   updateExchangeVolumeHistoryCommand = updateExchangeVolumeHistory,
   updateWoofi24hrVolumeCommand = updateWoofi24hrVolume,
   updateWoofiProDailyVolumeHistoryCommand = updateWoofiProDailyVolumeHistory,
+  updateWoofiProDailyVolumeByAccountCommand = updateWoofiProDailyVolumeByAccount,
   updateTotalWoofiMpCommand = updateTotalWoofiMp,
   updateStarChildPlatformStatsCommand = updateStarChildPlatformStats,
   getExchangeVolumeHistoryQuery = getExchangeVolumeHistory,
 } = {}) {
   let starChildRefreshInFlight = false
+  let woofiProRefreshInFlight = false
 
   async function runSafely(name, task) {
     try {
@@ -55,6 +58,22 @@ function createWorker({
     return true
   }
 
+  async function refreshWoofiPro(socket) {
+    if (woofiProRefreshInFlight) return
+    woofiProRefreshInFlight = true
+
+    try {
+      await runSafely('WOOFi Pro chart refresh', async () => {
+        await updateWoofiProDailyVolumeHistoryCommand()
+        const woofiProVolumeHistory = await getExchangeVolumeHistoryQuery({ exchangeId: 'woofi_pro' })
+        await cache.update({ woofiProVolumeHistory })
+        socket.emit('send', { woofiProVolumeHistory })
+      })
+    } finally {
+      woofiProRefreshInFlight = false
+    }
+  }
+
   async function start(socket){
     cronService.schedule('*/5 * * * *', async () => { // 5 minutes
       await runSafely('5 minute worker', async () => {
@@ -78,14 +97,11 @@ function createWorker({
     })
 
     cronService.schedule('*/10 * * * *', async () => { // 10 minutes
-      await runSafely('10 minute worker', async () => {
-        // updateWoofiFeeHistory()
-        await updateTotalWoofiMpCommand()
-        await updateWoofiProDailyVolumeHistoryCommand()
-        const woofiProVolumeHistory = await getExchangeVolumeHistoryQuery({ exchangeId: 'woofi_pro' })
-        await cache.update({ woofiProVolumeHistory })
-        socket.emit('send', { woofiProVolumeHistory })
-      })
+      await Promise.all([
+        refreshWoofiPro(socket),
+        runSafely('WOOFi Pro account refresh', updateWoofiProDailyVolumeByAccountCommand),
+        runSafely('WOOFi MP refresh', updateTotalWoofiMpCommand),
+      ])
     })
 
     cronService.schedule('* * * * *', async () => {
@@ -93,6 +109,7 @@ function createWorker({
     })
 
     await refreshStarChild(socket)
+    await refreshWoofiPro(socket)
   }
 
   return { start }
