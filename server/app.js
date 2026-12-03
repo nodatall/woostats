@@ -3,6 +3,7 @@ require('../environment')
 const express = require('express')
 const compression = require('compression')
 const path = require('path')
+const worker = require('./worker')
 
 function requireHttps(req, res, next) {
   const forwardedProto = req.headers['x-forwarded-proto']
@@ -20,7 +21,10 @@ const server = require('http').createServer(app)
 const socket = require('socket.io')(server)
 
 app.use(compression())
-app.get('/health', (req, res) => res.status(200).json({ status: 'ok' }))
+app.get('/health', (req, res) => {
+  res.set('X-WooStats-Pro-Refresh', worker.getWoofiProRefreshStatus())
+  res.status(200).json({ status: 'ok' })
+})
 app.use(requireHttps)
 app.use(express.static('client/dist'))
 
@@ -38,7 +42,7 @@ app.use(function (err, req, res) {
 })
 
 require('./socket').initializeSocket(socket)
-require('./worker').start(socket)
+worker.start(socket)
 require('./lib/wooWebsocket')(socket)
 require('./lib/orderlyWebsocket')(socket)
 

@@ -32,6 +32,7 @@ function createWorker({
 } = {}) {
   let starChildRefreshInFlight = false
   let woofiProRefreshInFlight = false
+  let woofiProRefreshStatus = 'pending'
 
   async function runSafely(name, task) {
     try {
@@ -64,10 +65,18 @@ function createWorker({
 
     try {
       await runSafely('WOOFi Pro chart refresh', async () => {
-        await updateWoofiProDailyVolumeHistoryCommand()
-        const woofiProVolumeHistory = await getExchangeVolumeHistoryQuery({ exchangeId: 'woofi_pro' })
-        await cache.update({ woofiProVolumeHistory })
-        socket.emit('send', { woofiProVolumeHistory })
+        let failureStatus = 'database-error'
+        try {
+          await updateWoofiProDailyVolumeHistoryCommand()
+          failureStatus = 'publish-error'
+          const woofiProVolumeHistory = await getExchangeVolumeHistoryQuery({ exchangeId: 'woofi_pro' })
+          await cache.update({ woofiProVolumeHistory })
+          socket.emit('send', { woofiProVolumeHistory })
+          woofiProRefreshStatus = 'ok'
+        } catch (error) {
+          woofiProRefreshStatus = error.code === 'ORDERLY_DAILY_STATS' ? 'source-error' : failureStatus
+          throw error
+        }
       })
     } finally {
       woofiProRefreshInFlight = false
@@ -112,7 +121,7 @@ function createWorker({
     await refreshWoofiPro(socket)
   }
 
-  return { start }
+  return { start, getWoofiProRefreshStatus: () => woofiProRefreshStatus }
 }
 
 module.exports = {

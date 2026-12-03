@@ -3,27 +3,13 @@ const { client } = require('../database')
 const dayjs = require('../lib/dayjs')
 
 const BROKER_ID = 'woofi_pro'
-const DAILY_STATS_URL = 'https://api.orderly.org/md/volume/builder/daily_stats'
+const ORDERLY_HOSTS = ['https://api-evm.orderly.org', 'https://api.orderly.org']
+const DAILY_STATS_PATH = '/md/volume/builder/daily_stats'
 const DECIMAL = /^\d+(?:\.\d+)?$/
 
 module.exports = async function updateWoofiProDailyVolumeHistory() {
-  let data
-  try {
-    const response = await axios.get(DAILY_STATS_URL, {
-      params: { broker_id: BROKER_ID },
-      timeout: 15000,
-    })
-    data = response.data
-  } catch (error) {
-    throw new Error(`Orderly daily stats request failed (${error.response?.status || error.code || 'unknown error'})`)
-  }
-
   const today = dayjs.utc().startOf('day')
-  const todayDate = today.format('YYYY-MM-DD')
-  const rows = parseDailyStats(data, todayDate)
-  if (!rows.some(({ date }) => date >= today.subtract(1, 'day').format('YYYY-MM-DD'))) {
-    throw new Error('Orderly daily stats are stale')
-  }
+  const rows = await fetchDailyStats(today)
 
   // Fill any missing dates, and refresh the last saved day and the recent
   // window to pick up corrections and partial-day volume.
@@ -42,6 +28,31 @@ module.exports = async function updateWoofiProDailyVolumeHistory() {
        AND volume_by_exchange.volume IS DISTINCT FROM EXCLUDED.volume`,
     [BROKER_ID, JSON.stringify(rows), today.subtract(2, 'day').format('YYYY-MM-DD')]
   )
+}
+
+async function fetchDailyStats(today) {
+  const todayDate = today.format('YYYY-MM-DD')
+  const yesterday = today.subtract(1, 'day').format('YYYY-MM-DD')
+  const failures = []
+  for (const host of ORDERLY_HOSTS) {
+    try {
+      const { data } = await axios.get(host + DAILY_STATS_PATH, {
+        params: { broker_id: BROKER_ID },
+        timeout: 15000,
+      })
+      const rows = parseDailyStats(data, todayDate)
+      if (!rows.some(({ date }) => date >= yesterday)) {
+        throw new Error('Orderly daily stats are stale')
+      }
+      return rows
+    } catch (error) {
+      const reason = error.response?.status || error.code || error.message
+      failures.push(`${host}: ${reason}`)
+    }
+  }
+  const error = new Error(`Orderly daily stats failed (${failures.join(', ')})`)
+  error.code = 'ORDERLY_DAILY_STATS'
+  throw error
 }
 
 function parseDailyStats(data, today) {
